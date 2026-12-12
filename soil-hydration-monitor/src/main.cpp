@@ -26,6 +26,12 @@ uint32_t buttonChanged = 0, buttonPressed = 0;
 constexpr int SOIL_PIN = A0;
 constexpr int BATTERY_PIN = A1; // GPIO3: BAT+ -> 100K -> A1 -> 100K -> GND
 constexpr uint32_t MONITOR_MS = 15UL * 60 * 1000;
+#ifdef SOIL_SLEEP_TEST
+// Hardware-validation build only; release firmware always sleeps 15 minutes.
+constexpr uint32_t SLEEP_MS = 10000;
+#else
+constexpr uint32_t SLEEP_MS = MONITOR_MS;
+#endif
 constexpr uint32_t WATER_MS = 5000;
 constexpr uint32_t WATER_TIMEOUT_MS = 10UL * 60 * 1000;
 constexpr uint32_t FILE_RECORDS = 4096;
@@ -131,7 +137,20 @@ void sample() {
   Serial.printf("battery=%u mV valid=%s estimate=%.0f%%\n",latestBatteryMv,validBatteryMv(latestBatteryMv)?"yes":"no",batteryPercent(latestBatteryMv));
 }
 // No open log handles survive sample(); flush and close precede sleep.
-void enterSleep() {
+bool reportBeforeSleep(uint32_t budgetMs) {
+  if (!homeAssistant.settings.enabled || network.settings.mode == WifiChoice::Host) return false;
+  homeAssistant.setSleeping(true);
+  uint32_t started = millis();
+  while (uint32_t(millis() - started) < budgetMs) {
+    if (digitalRead(BUTTON_PIN) == LOW) return false;
+    homeAssistant.tick(network.joined());
+    publishHomeAssistant();
+    if (homeAssistant.delivered()) return true;
+    delay(10);
+  }
+  return false;
+}
+void enterSleep(bool scheduled = false) {
   if (!storageReady || !writeHealthy) {
     Serial.println("Sleep cancelled: history storage unavailable.");
     sleepRequested = false;
@@ -139,15 +158,23 @@ void enterSleep() {
   }
   if (digitalRead(BUTTON_PIN) == LOW) return; // must release before arming low-level wake
   esp_err_t gpioResult = esp_deep_sleep_enable_gpio_wakeup(1ULL << BUTTON_PIN, ESP_GPIO_WAKEUP_GPIO_LOW);
-  esp_err_t timerResult = esp_sleep_enable_timer_wakeup(uint64_t(MONITOR_MS)*1000);
+  esp_err_t timerResult = esp_sleep_enable_timer_wakeup(uint64_t(SLEEP_MS)*1000);
   if (gpioResult != ESP_OK || timerResult != ESP_OK) {
     Serial.println("Sleep cancelled: wake source configuration failed.");
     sleepRequested = false;
     return;
   }
-  Serial.println("Deep sleep: 15-minute logging; press D2 button to open hotspot.");
+  bool delivered = reportBeforeSleep(scheduled ? 45000 : 3000);
+  if (digitalRead(BUTTON_PIN) == LOW) {
+    homeAssistant.setSleeping(false);
+    sleepRequested = false;
+    Serial.println("Sleep cancelled: button wake requested.");
+    return;
+  }
+  Serial.printf("Sleep report: %s; next timer in %u seconds.\n", delivered ? "broker confirmed" : "not delivered (local history retained)", SLEEP_MS/1000);
+  Serial.println("Deep sleep: press D2 button for live monitoring.");
   Serial.flush();
-  homeAssistant.stop();
+  homeAssistant.stop(delivered);
   server.stop();
   WiFi.mode(WIFI_OFF);
   digitalWrite(LED_PIN, LOW);
@@ -334,6 +361,12 @@ void homeAssistantSettings() {
 String serialLine;
 bool serialOverflow = false;
 void provisionSerial(const String &line) {
+  if (line == "sleep") {
+    watering = false;
+    sample();
+    enterSleep();
+    return;
+  }
   int fields[5] = {}; int count = 0;
   for (unsigned i = 0; i < line.length() && count < 5; ++i) if (line[i] == '\t') fields[count++] = i;
   if (line.startsWith("W\t") && count == 2) {
@@ -404,24 +437,31 @@ void setup() {
   storageReady = LittleFS.begin(false);
   if (!storageReady && !prefs.getBool("fsInit",false)) storageReady=LittleFS.begin(true);
   if (storageReady) { prefs.putBool("fsInit",true); countFile(PREVIOUS); currentCount=countFile(CURRENT); }
-  // Timer wakes only log, unless someone is pressing the button.
-  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && digitalRead(BUTTON_PIN) == HIGH) {
-    delay(1000); // allow the continuously powered probe/ADC to settle
-    sample();
-    enterSleep();
-  }
   NetworkSettings saved;
   if (prefs.getBytesLength("wifiCfg") == sizeof(saved)) {
     prefs.getBytes("wifiCfg", &saved, sizeof(saved));
     if (validNetworkSettings(saved)) network.settings = saved;
   }
-  network.begin(apPassword);
   MqttSettings mqttSaved;
   if (prefs.getBytesLength("mqttCfg") == sizeof(mqttSaved)) {
     prefs.getBytes("mqttCfg", &mqttSaved, sizeof(mqttSaved));
     if (validMqttSettings(mqttSaved)) homeAssistant.settings = mqttSaved;
   }
-  homeAssistant.begin(network.hostname);
+  // Timer wakes save one reading, report over station Wi-Fi only, and sleep.
+  // A button held during the reporting window returns to interactive mode.
+  if (wakeCause == ESP_SLEEP_WAKEUP_TIMER && digitalRead(BUTTON_PIN) == HIGH) {
+    delay(1000);
+    sample();
+    if (homeAssistant.settings.enabled && network.settings.mode != WifiChoice::Host) {
+      network.begin(apPassword, true);
+      homeAssistant.begin(network.hostname, esp_random());
+    }
+    enterSleep(true);
+    homeAssistant.stop(); // reached only if sleep was cancelled
+    homeAssistant.setSleeping(false);
+  }
+  network.begin(apPassword);
+  homeAssistant.begin(network.hostname, esp_random());
   Serial.printf("\nWi-Fi: Soil Monitor\nPassword: %s\nDashboard: http://192.168.4.1\n",apPassword.c_str());
   const char *headers[]={"X-Soil-Token"}; server.collectHeaders(headers,1);
   server.on("/",HTTP_GET,[]{server.send_P(200,"text/html",DASHBOARD);});

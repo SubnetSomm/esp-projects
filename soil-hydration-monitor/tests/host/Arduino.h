@@ -18,5 +18,6 @@ inline String operator+(const char *a,const String &b){return String(a)+b;}
 inline String operator+(const String &a,const char *b){return a+String(b);}
 extern uint32_t mockMillis;
 inline uint32_t millis(){return mockMillis;}
+inline void delay(uint32_t ms){mockMillis+=ms;}
 struct MockEsp {uint64_t getEfuseMac(){return 0x123456;}};
 extern MockEsp ESP;

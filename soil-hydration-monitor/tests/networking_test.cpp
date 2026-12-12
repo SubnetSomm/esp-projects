@@ -40,4 +40,15 @@ int main(){
  assert(n.startScan()==WIFI_SCAN_RUNNING && n.hotspot);
  // Network names are JSON escaped and never interpreted as HTML.
  assert(jsonQuote("quote\"\\\n")=="\"quote\\\"\\\\\\u000a\"");
+ // Scheduled reporting starts station Wi-Fi only, with no AP startup.
+ MonitorNetwork scheduled;
+ scheduled.settings.mode=WifiChoice::Join;
+ std::strcpy(scheduled.settings.ssid,"test-network");
+ std::strcpy(scheduled.settings.password,"example-secret");
+ WiFi.radioMode=0;int priorAttempts=WiFi.attempts;
+ scheduled.begin("recovery-password",true);
+ assert(WiFi.radioMode==WIFI_STA && !scheduled.hotspot);
+ assert(WiFi.attempts==priorAttempts+1 && !WiFi.persistence);
+ assert(scheduled.hostname=="soil-monitor-123456");
+
 }

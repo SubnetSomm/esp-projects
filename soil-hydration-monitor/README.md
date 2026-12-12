@@ -112,3 +112,15 @@ Combined Wi-Fi/LED/soil-guidance/battery-calibration firmware uploaded on 2026-1
 ## Dashboard copy update (2026-10-26)
 
 The dashboard now uses finished-product wording for plant calibration, watering guidance, monitoring controls, and battery status. User-facing provisional labels have been removed. Relative-moisture and estimated-charge labels remain so the displayed measurements retain their meaning. Calibration references, watering logic, battery correction, Wi-Fi settings, LED patterns, history, and hardware connections are unchanged. Earlier technical calibration notes above describe the measurement method and remain available for reference.
+
+## Scheduled Home Assistant reporting
+
+The current Home Assistant branch sends a reading before manual sleep and on each
+15-minute timer wake. Scheduled reporting uses station Wi-Fi only, keeps the LED
+off, waits for broker echoes of the reading and Sleeping status, then disconnects
+cleanly and sleeps again. A failed connection has a bounded retry window and
+retains the local reading. Button wake still restores live monitoring, watering
+controls, and the existing LED patterns. Reading entities stay visible between
+reports (one-hour expiry); controls are unavailable while sleeping. The separate
+Device status entity distinguishes Awake, Sleeping, and Offline. See
+[HOME_ASSISTANT.md](HOME_ASSISTANT.md) for timing and validation details.

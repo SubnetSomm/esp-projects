@@ -23,13 +23,21 @@ public:
   NetworkSettings settings = {1, WifiChoice::Host, {}, {}};
   bool hotspot = false;
   String hostname;
-  void begin(const String &password) {
+  void begin(const String &password, bool stationOnly = false) {
     apPassword = password;
     char name[32];
     snprintf(name, sizeof(name), "soil-monitor-%06x", unsigned(ESP.getEfuseMac() & 0xffffff));
     hostname = name;
     WiFi.persistent(false); // credentials belong only in our Preferences blob
     WiFi.setHostname(hostname.c_str());
+    if (stationOnly) {
+      // Scheduled reporting never starts a hotspot, mDNS, or the web server.
+      WiFi.mode(WIFI_STA);
+      WiFi.setAutoReconnect(true);
+      attemptSince = millis();
+      if (settings.mode != WifiChoice::Host) WiFi.begin(settings.ssid, settings.password[0] ? settings.password : nullptr);
+      return;
+    }
     apply();
     mdns = MDNS.begin(hostname.c_str());
     if (mdns) MDNS.addService("http", "tcp", 80);
