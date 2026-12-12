@@ -13,3 +13,6 @@ secrets.yml
 *.key
 *.zip
 *.csv
+*.local.json
+.local/
+__pycache__/

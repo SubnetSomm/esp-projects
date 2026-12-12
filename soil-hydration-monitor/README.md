@@ -1,4 +1,13 @@
-# Standalone soil monitor — local Wi-Fi dashboard
+# Soil monitor with Home Assistant
+
+This branch adds Home Assistant through local MQTT discovery while retaining the
+dashboard, calibration, battery measurement, button, LED, and CSV history.
+See [HOME_ASSISTANT.md](HOME_ASSISTANT.md) for setup and behavior. The `main`
+branch remains the standalone release. The notes below document that shared
+standalone foundation; Home Assistant mode uses a one-minute monitor interval
+and adds the entities and controls described in the setup guide.
+
+## Standalone foundation
 
 This version runs on the XIAO ESP32C3 without Home Assistant or a phone app. Use its portable hotspot, join an existing 2.4 GHz Wi-Fi network, or use both. A router and internet are optional.
 

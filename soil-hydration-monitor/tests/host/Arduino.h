@@ -10,6 +10,7 @@ public:
  String(int n):std::string(std::to_string(n)){}
  String(unsigned n):std::string(std::to_string(n)){}
  String(unsigned long n):std::string(std::to_string(n)){}
+ String(float n, unsigned char decimals) {char text[64]; std::snprintf(text,sizeof(text),"%.*f",int(decimals),double(n));assign(text);}
  size_t length() const{return size();}
 };
 inline String operator+(const String &a,const String &b){return String(static_cast<const std::string &>(a)+static_cast<const std::string &>(b));}

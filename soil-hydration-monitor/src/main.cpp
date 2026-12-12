@@ -11,6 +11,7 @@
 #include "battery.h"
 #include "guidance.h"
 #include "networking.h"
+#include "home_assistant.h"
 RTC_DATA_ATTR GuidanceState guidance = {};
 
 // Soil probe, battery divider, and active-low momentary button.
@@ -49,6 +50,15 @@ bool watering = false, storageReady = false, writeHealthy = true;
 String apPassword;
 String csrf;
 MonitorNetwork network;
+HomeAssistant homeAssistant;
+constexpr uint32_t HOME_MONITOR_MS = 60000;
+uint32_t sampleInterval() { return watering ? WATER_MS : homeAssistant.settings.enabled ? HOME_MONITOR_MS : MONITOR_MS; }
+float moisture(uint16_t raw);
+void publishHomeAssistant() {
+  homeAssistant.publishState(latestRaw, moisture(latestRaw), latestBatteryMv, watering,
+    soilAdvice(guidance, latestRaw, dryRaw, wetRaw), guidance.needsWater,
+    validSoilRaw(latestRaw), WiFi.RSSI(), sequence);
+}
 LedSignal currentLedSignal() {
   if (sleepRequested) return LedSignal::SleepReady;
   if (!storageReady || !writeHealthy || !validSoilRaw(latestRaw)) return LedSignal::Fault;
@@ -98,6 +108,7 @@ void sample() {
   for (int i=0;i<32;++i) { batteryTotal += analogReadMilliVolts(BATTERY_PIN); delay(3); }
   latestBatteryMv = calibrateBatteryMv((batteryTotal * 2 + 16) / 32);
   lastSample = millis();
+  homeAssistant.changed();
   observeSoil(guidance, latestRaw, dryRaw, wetRaw, sessionSeconds());
   if (persistedNeedsWater != guidance.needsWater) {
     if (prefs.putBool("needsWater", guidance.needsWater)) persistedNeedsWater = guidance.needsWater;
@@ -136,6 +147,7 @@ void enterSleep() {
   }
   Serial.println("Deep sleep: 15-minute logging; press D2 button to open hotspot.");
   Serial.flush();
+  homeAssistant.stop();
   server.stop();
   WiFi.mode(WIFI_OFF);
   digitalWrite(LED_PIN, LOW);
@@ -181,7 +193,7 @@ void status() {
   s += ",\"mode\":\"" + String(watering ? "watering" : "monitor") + "\",\"boot\":" + String(bootId);
   s += ",\"epoch\":" + String(epoch) + ",\"seconds\":" + String(now.seconds);
   s += ",\"sampleAge\":" + String(uint32_t(millis()-lastSample)/1000);
-  s += ",\"nextSample\":" + String(max(0L, long((watering ? WATER_MS : MONITOR_MS) - min(uint32_t(millis()-lastSample), watering ? WATER_MS : MONITOR_MS)))/1000);
+  s += ",\"nextSample\":" + String(max(0L, long(sampleInterval() - min(uint32_t(millis()-lastSample), sampleInterval())))/1000);
   s += ",\"wateringRemaining\":" + String(watering ? (WATER_TIMEOUT_MS-min(uint32_t(millis()-wateringSince), WATER_TIMEOUT_MS))/1000 : 0);
   s += ",\"dry\":" + String(dryRaw) + ",\"wet\":" + String(wetRaw);
   s += ",\"soilValid\":" + String(validSoilRaw(latestRaw) ? "true" : "false");
@@ -193,6 +205,8 @@ void status() {
   s += ",\"records\":" + String(storageReady ? currentCount + countFile(PREVIOUS) : 0);
   s += ",\"wifi\":" + network.statusJson();
   s += ",\"led\":\"" + String(ledSignalName(currentLedSignal())) + "\"";
+  s += ",\"homeAssistant\":" + homeAssistant.statusJson();
+  s += ",\"monitorInterval\":" + String(homeAssistant.settings.enabled ? HOME_MONITOR_MS / 1000 : MONITOR_MS / 1000);
   s += ",\"token\":\"" + csrf + "\"}";
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", s);
@@ -284,6 +298,67 @@ void wifiScanResults() {
   server.sendHeader("Cache-Control", "no-store");
   server.send(200, "application/json", out + "]}");
 }
+bool saveHomeAssistantSettings(const MqttSettings &next) {
+  if (!validMqttSettings(next) || prefs.putBytes("mqttCfg", &next, sizeof(next)) != sizeof(next)) return false;
+  // Publish offline to the old broker before replacing its settings.
+  homeAssistant.stop();
+  homeAssistant.settings = next;
+  homeAssistant.reconfigure();
+  return true;
+}
+void homeAssistantSettings() {
+  if (!authorize()) return;
+  MqttSettings next = homeAssistant.settings;
+  next.enabled = server.arg("enabled") == "true";
+  String host = server.arg("host"), port = server.arg("port"), username = server.arg("username"), password = server.arg("password");
+  bool digits = port.length() > 0 && port.length() <= 5;
+  for (char c : port) if (c < '0' || c > '9') digits = false;
+  long n = port.toInt();
+  if (host.length() >= sizeof(next.host) || username.length() >= sizeof(next.username) ||
+      password.length() >= sizeof(next.password) || !digits || n < 1 || n > 65535) {
+    server.send(400, "application/json", "{\"error\":\"Check broker address, port, and credential lengths\"}"); return;
+  }
+  // A blank field keeps the saved password only for the same host/port/user.
+  bool same = host == next.host && n == next.port && username == next.username;
+  if (!password.length() && same && server.arg("clearPassword") != "true") password = next.password;
+  host.toCharArray(next.host, sizeof(next.host)); next.port = uint16_t(n);
+  username.toCharArray(next.username, sizeof(next.username)); password.toCharArray(next.password, sizeof(next.password));
+  if (!saveHomeAssistantSettings(next)) {
+    server.send(400, "application/json", "{\"error\":\"Invalid settings or settings could not be saved\"}"); return;
+  }
+  sample(); status();
+}
+// USB provisioning is local-only, bounded, and never echoes credentials.
+// W<TAB>SSID<TAB>password or M<TAB>host<TAB>port<TAB>username<TAB>password.
+// Send ? on its own for the existing diagnostic status output.
+String serialLine;
+bool serialOverflow = false;
+void provisionSerial(const String &line) {
+  int fields[5] = {}; int count = 0;
+  for (unsigned i = 0; i < line.length() && count < 5; ++i) if (line[i] == '\t') fields[count++] = i;
+  if (line.startsWith("W\t") && count == 2) {
+    NetworkSettings next = network.settings;
+    String ssid = line.substring(fields[0]+1, fields[1]), pass = line.substring(fields[1]+1);
+    next.mode = WifiChoice::Join;
+    if (!ssid.length() || ssid.length() > 32 || pass.length() > 63) { Serial.println("Provisioning failed: invalid Wi-Fi fields."); return; }
+    ssid.toCharArray(next.ssid,sizeof(next.ssid)); pass.toCharArray(next.password,sizeof(next.password));
+    if (!validNetworkSettings(next) || prefs.putBytes("wifiCfg", &next, sizeof(next)) != sizeof(next)) { Serial.println("Provisioning failed: Wi-Fi settings."); return; }
+    network.settings = next; network.scheduleApply(); Serial.println("Wi-Fi settings saved; joining network.");
+  } else if (line.startsWith("M\t") && count == 4) {
+    MqttSettings next;
+    next.enabled = true;
+    String host = line.substring(fields[0]+1, fields[1]), port = line.substring(fields[1]+1, fields[2]);
+    String username = line.substring(fields[2]+1, fields[3]), password = line.substring(fields[3]+1);
+    bool numeric = port.length() > 0 && port.length() <= 5;
+    for (char c : port) if (c < '0' || c > '9') numeric = false;
+    long n = port.toInt();
+    if (host.length() >= sizeof(next.host) || username.length() >= sizeof(next.username) || password.length() >= sizeof(next.password) || !numeric || n < 1 || n > 65535) { Serial.println("Provisioning failed: MQTT fields."); return; }
+    host.toCharArray(next.host,sizeof(next.host)); next.port = uint16_t(n);
+    username.toCharArray(next.username,sizeof(next.username)); password.toCharArray(next.password,sizeof(next.password));
+    if (!saveHomeAssistantSettings(next)) { Serial.println("Provisioning failed: MQTT settings."); return; }
+    sample(); Serial.println("Home Assistant MQTT settings saved.");
+  } else Serial.println("Provisioning failed: invalid command.");
+}
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW);
@@ -341,10 +416,17 @@ void setup() {
     if (validNetworkSettings(saved)) network.settings = saved;
   }
   network.begin(apPassword);
+  MqttSettings mqttSaved;
+  if (prefs.getBytesLength("mqttCfg") == sizeof(mqttSaved)) {
+    prefs.getBytes("mqttCfg", &mqttSaved, sizeof(mqttSaved));
+    if (validMqttSettings(mqttSaved)) homeAssistant.settings = mqttSaved;
+  }
+  homeAssistant.begin(network.hostname);
   Serial.printf("\nWi-Fi: Soil Monitor\nPassword: %s\nDashboard: http://192.168.4.1\n",apPassword.c_str());
   const char *headers[]={"X-Soil-Token"}; server.collectHeaders(headers,1);
   server.on("/",HTTP_GET,[]{server.send_P(200,"text/html",DASHBOARD);});
   server.on("/api/status",HTTP_GET,status);
+  server.on("/api/home-assistant",HTTP_POST,homeAssistantSettings);
   server.on("/api/wifi",HTTP_GET,[]{server.sendHeader("Cache-Control", "no-store"); server.send(200,"application/json",network.statusJson());});
   server.on("/api/wifi",HTTP_POST,wifiSettings);
   server.on("/api/wifi/scan",HTTP_POST,wifiScanStart);
@@ -387,13 +469,29 @@ void loop() {
   server.handleClient();
   handleButton();
   network.tick();
+  homeAssistant.tick(network.joined());
+  int remoteMode = homeAssistant.takeMode();
+  if (remoteMode >= 0) setMode(remoteMode == 1);
+  if (homeAssistant.takeSample()) sample();
+  publishHomeAssistant();
   updateLed();
-  if(Serial.available() && Serial.read()=='?') {
+  while (Serial.available()) {
+    char incoming = char(Serial.read());
+    if (incoming == '?' && serialLine.length() == 0 && !serialOverflow) {
     Serial.printf("Wi-Fi: Soil Monitor\nPassword: %s\nDashboard: http://192.168.4.1\nHistory: %s (%u current records)\n",apPassword.c_str(),storageReady&&writeHealthy?"healthy":"unavailable",currentCount);
     Serial.printf("Battery: %u mV; valid=%s; estimate=%.0f%%\n",latestBatteryMv,validBatteryMv(latestBatteryMv)?"yes":"no",batteryPercent(latestBatteryMv));
     Serial.printf("Network: %s\nLED: %s\n", network.statusJson().c_str(), ledSignalName(currentLedSignal()));
+    Serial.printf("Home Assistant: %s\n", homeAssistant.statusJson().c_str());
+    } else if (incoming == '\n') {
+      if (serialOverflow) Serial.println("Provisioning failed: command too long.");
+      else if (serialLine.length()) provisionSerial(serialLine);
+      serialLine = ""; serialOverflow = false;
+    } else if (incoming != '\r' && !serialOverflow) {
+      if (serialLine.length() < 512) serialLine += incoming;
+      else { serialLine = ""; serialOverflow = true; }
+    }
   }
   if(watering && uint32_t(millis()-wateringSince)>=WATER_TIMEOUT_MS) setMode(false);
-  if(uint32_t(millis()-lastSample)>=(watering?WATER_MS:MONITOR_MS)) sample();
+  if(uint32_t(millis()-lastSample)>=sampleInterval()) sample();
   delay(2);
 }

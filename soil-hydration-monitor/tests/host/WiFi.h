@@ -21,6 +21,7 @@ public:
  void disconnect(bool,bool){wifiStatus=0;}
  void setAutoReconnect(bool on){autoReconnect=on;}
  int status()const{return wifiStatus;}
+ int RSSI()const{return -55;}
  int begin(const char *ssid,const char *password){++attempts;lastSsid=ssid;lastPassword=password?password:"";return 0;}
  bool softAPConfig(IPAddress ip,IPAddress,IPAddress){apAddress=ip;return true;}
  bool softAP(const char*,const char*,int,bool,int){return true;}
@@ -31,3 +32,8 @@ public:
  int scanNetworks(bool,bool,bool,int){scanStatus=WIFI_SCAN_RUNNING;return scanStatus;}
 };
 extern MockWifi WiFi;
+class WiFiClient {
+public:
+ void setTimeout(unsigned){}
+ void stop(){}
+};
