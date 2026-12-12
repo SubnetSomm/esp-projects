@@ -130,10 +130,11 @@ private:
   bool discover() {
     bool ok = sensor("moisture", "Relative moisture", ",\"unit_of_measurement\":\"%\",\"state_class\":\"measurement\",\"icon\":\"mdi:water-percent\"");
     ok = sensor("raw", "Soil raw", ",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\"") && ok;
-    ok = sensor("battery_voltage", "Battery voltage", ",\"device_class\":\"voltage\",\"unit_of_measurement\":\"V\",\"state_class\":\"measurement\"") && ok;
+    ok = sensor("battery_voltage", "Battery voltage", ",\"device_class\":\"voltage\",\"unit_of_measurement\":\"V\",\"state_class\":\"measurement\",\"suggested_display_precision\":2") && ok;
     ok = sensor("battery_percent", "Estimated battery charge", ",\"device_class\":\"battery\",\"unit_of_measurement\":\"%\",\"state_class\":\"measurement\"") && ok;
     ok = sensor("rssi", "Wi-Fi signal", ",\"device_class\":\"signal_strength\",\"unit_of_measurement\":\"dBm\",\"state_class\":\"measurement\",\"entity_category\":\"diagnostic\"") && ok;
-    ok = sensor("advice", "Watering guidance", ",\"icon\":\"mdi:flower\"") && ok;
+    ok = entity("sensor", "advice", "Watering guidance",
+      ",\"value_template\":\"{{ {'moisture_okay':'Moisture looks good','water_soon':'Water soon','confirm_dry':'Checking moisture','water_needed':'Water your plant','check_sensor':'Check the probe'}.get(value_json.advice, 'Checking moisture') }}\",\"expire_after\":180,\"icon\":\"mdi:flower\"") && ok;
     ok = entity("binary_sensor", "needs_water", "Water needed", ",\"value_template\":\"{{ 'ON' if value_json.needs_water else 'OFF' }}\",\"expire_after\":180,\"icon\":\"mdi:watering-can\"") && ok;
     ok = entity("binary_sensor", "soil_valid", "Probe valid", ",\"value_template\":\"{{ 'ON' if value_json.soil_valid else 'OFF' }}\",\"expire_after\":180,\"entity_category\":\"diagnostic\"") && ok;
     ok = entity("select", "sampling_mode", "Sampling mode", ",\"value_template\":\"{{ value_json.mode }}\",\"command_topic\":" + jsonQuote(base + "/mode/set") + ",\"options\":[\"monitor\",\"watering\"],\"retain\":false") && ok;
