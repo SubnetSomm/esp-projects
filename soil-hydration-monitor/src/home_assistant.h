@@ -147,7 +147,8 @@ private:
     String stateTopic = base + "/state";
     String s = "{\"name\":" + jsonQuote(name) + ",\"unique_id\":" + jsonQuote(id + "_" + key);
     s += ",\"state_topic\":" + jsonQuote(stateTopic) + ",\"availability_topic\":" + jsonQuote(base + "/availability");
-    if (String(domain) != "select") s += ",\"availability_template\":\"{{ 'online' if value in ['online','sleeping'] else 'offline' }}\"";
+    if (String(domain) == "select") s += ",\"availability_template\":\"{{ 'online' if value == 'online' else 'offline' }}\"";
+    else s += ",\"availability_template\":\"{{ 'online' if value in ['online','sleeping'] else 'offline' }}\"";
     s += ",\"device\":{\"identifiers\":[" + jsonQuote(id) + "],\"name\":\"Soil Monitor\",\"manufacturer\":\"Seeed Studio\",\"model\":\"XIAO ESP32C3 soil monitor\",\"sw_version\":\"home-assistant-2\",\"configuration_url\":" + jsonQuote("http://" + WiFi.localIP().toString()) + "}";
     s += options + "}";
     return client.publish((String("homeassistant/") + domain + "/" + id + "/" + key + "/config").c_str(), s.c_str(), true);
@@ -169,7 +170,7 @@ private:
     // Buttons have no state_topic; construct the button separately below.
     String button = "{\"name\":\"Sample now\",\"unique_id\":" + jsonQuote(id + "_sample_now") +
       ",\"command_topic\":" + jsonQuote(base + "/sample/set") + ",\"availability_topic\":" + jsonQuote(base + "/availability") +
-      ",\"payload_press\":\"PRESS\",\"retain\":false,\"device\":{\"identifiers\":[" + jsonQuote(id) + "]}}";
+      ",\"availability_template\":\"{{ 'online' if value == 'online' else 'offline' }}\",\"payload_press\":\"PRESS\",\"retain\":false,\"device\":{\"identifiers\":[" + jsonQuote(id) + "]}}";
     ok = client.publish(("homeassistant/button/" + id + "/sample_now/config").c_str(), button.c_str(), true) && ok;
     String activity = "{\"name\":\"Device status\",\"unique_id\":" + jsonQuote(id + "_device_status") +
       ",\"state_topic\":" + jsonQuote(base + "/availability") +
