@@ -24,7 +24,7 @@ int main() {
   mockMillis=29999;ha.tick(true);assert(mqtt.attempts==1);
   mockMillis=30000;mqtt.connectResult=true;ha.tick(true);assert(mqtt.attempts==2);
   assert(mqtt.willPayload=="offline" && mqtt.willTopic=="soil_monitor/soil-monitor-test/availability");
-  assert(mqtt.subscribed.size()==5);
+  assert(mqtt.subscribed.size()==6);
   assert(mqtt.published[0].payload.empty() && mqtt.published[0].retained);
   assert(mqtt.published[1].payload.empty() && mqtt.published[1].retained);
   unsigned configs=0;
@@ -32,7 +32,7 @@ int main() {
     assert(p.payload.find("test-private-password")==String::npos);
     if(p.topic.find("/config")!=String::npos){++configs;assert(p.retained);std::cout<<p.payload<<"\n";}
   }
-  assert(configs==11);
+  assert(configs==18);
   assert(ha.statusJson().find("test-private-password")==String::npos);
   assert(ha.publishState(2800,41.3f,3822,false,"moisture_okay",false,true,-55,100));
   assert(!mqtt.published[mqtt.published.size()-2].retained);
@@ -60,7 +60,12 @@ int main() {
   mqtt.receive("soil_monitor/soil-monitor-test/state", "{invalid}");assert(!ha.delivered());
   mqtt.receive("soil_monitor/soil-monitor-test/state", lastPayload);assert(!ha.delivered());
   mqtt.receive("soil_monitor/soil-monitor-test/availability","online");assert(ha.delivered());
-  ha.setSleeping(true);assert(!ha.delivered());
+  mqtt.receive("soil_monitor/soil-monitor-test/calibration/set","dry=2650");
+  assert(ha.calibrationCommand=="dry=2650");
+  ha.setSleeping(true);
+  mqtt.receive("soil_monitor/soil-monitor-test/calibration/set","save_calibration");
+  assert(!ha.calibrationCommand.length());
+  assert(!ha.delivered());
   assert(ha.publishState(2800,40,3800,false,"moisture_okay",false,true,-55,103));
   assert(mqtt.published.back().payload=="sleeping");
   mqtt.receive("soil_monitor/soil-monitor-test/mode/set","watering");assert(ha.takeMode()==-1);

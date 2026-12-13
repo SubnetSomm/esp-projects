@@ -392,6 +392,50 @@ void provisionSerial(const String &line) {
     sample(); Serial.println("Home Assistant MQTT settings saved.");
   } else Serial.println("Provisioning failed: invalid command.");
 }
+bool saveCalibration(uint16_t dry, uint16_t wet) {
+  if (!validSoilCalibration(dry, wet)) return false;
+  // Store both endpoints in one NVS write. Older installations use separate keys.
+  if (prefs.putUInt("soilPair", (uint32_t(dry) << 16) | wet) != 4) return false;
+  dryRaw = dry; wetRaw = wet;
+  homeAssistant.resetDraft(dry, wet);
+  resetGuidance(guidance); persistedNeedsWater = false; prefs.putBool("needsWater", false);
+  sample();
+  return true;
+}
+
+void handleCalibration() {
+  auto &ha = homeAssistant;
+  String cmd = ha.calibrationCommand;
+  if (!cmd.length()) return;
+  ha.calibrationCommand = "";
+  ha.changed();
+  if (cmd == "discard_changes") {
+    ha.resetDraft(dryRaw, wetRaw);
+    return;
+  }
+  if (cmd == "save_calibration") {
+    if (!validSoilCalibration(ha.draftDry, ha.draftWet))
+      ha.calStatus = "Separate references by at least 100 counts";
+    else if (ha.draftDry == dryRaw && ha.draftWet == wetRaw)
+      ha.calStatus = "Saved";
+    else if (!saveCalibration(ha.draftDry, ha.draftWet))
+      ha.calStatus = "Save failed";
+    return;
+  }
+  if (cmd == "capture_dry" || cmd == "capture_wet") {
+    sample();
+    if (!validSoilRaw(latestRaw)) { ha.calStatus = "Check the probe"; return; }
+    (cmd == "capture_dry" ? ha.draftDry : ha.draftWet) = latestRaw;
+  } else {
+    if ((!cmd.startsWith("dry=") && !cmd.startsWith("wet=")) || cmd.length() < 5 || cmd.length() > 8) return;
+    for (unsigned i = 4; i < cmd.length(); ++i) if (!isDigit(cmd[i])) return;
+    long value = cmd.substring(4).toInt();
+    if (value > 4095) return;
+    (cmd[0] == 'd' ? ha.draftDry : ha.draftWet) = value;
+  }
+  ha.calStatus = ha.draftDry == dryRaw && ha.draftWet == wetRaw ? "Saved" : "Unsaved changes";
+}
+
 void setup() {
   Serial.begin(115200);
   pinMode(LED_PIN, OUTPUT); digitalWrite(LED_PIN, LOW);
@@ -422,6 +466,11 @@ void setup() {
   if (!validSoilCalibration(dryRaw, wetRaw)) {
     dryRaw = SOIL_NEEDS_WATER_RAW; wetRaw = SOIL_SETTLED_WET_RAW;
   }
+  uint32_t pair = prefs.getUInt("soilPair", 0);
+  if (validSoilCalibration(pair >> 16, uint16_t(pair))) {
+    dryRaw = pair >> 16; wetRaw = uint16_t(pair);
+  }
+  homeAssistant.resetDraft(dryRaw, wetRaw);
   persistedNeedsWater = prefs.getBool("needsWater", false);
   if (!sleepWake) resetGuidance(guidance, persistedNeedsWater);
   if (prefs.getBytesLength("anchors") == sizeof(anchors)) prefs.getBytes("anchors",anchors,sizeof(anchors));
@@ -496,9 +545,8 @@ void setup() {
     auto numeric=[](const String &s){if(!s.length())return false;for(char c:s)if(c<'0'||c>'9')return false;return true;};
     int dry=d.toInt(),wet=w.toInt();
     if(!numeric(d)||!numeric(w)||d.length()>4||w.length()>4||dry>4095||wet>4095||abs(dry-wet)<100) {server.send(400,"application/json","{\"error\":\"Use 0–4095 and separate endpoints by at least 100 counts\"}");return;}
-    dryRaw=dry;wetRaw=wet;prefs.putUShort("dry",dryRaw);prefs.putUShort("wet",wetRaw);
-    resetGuidance(guidance); persistedNeedsWater = false; prefs.putBool("needsWater", false);
-    sample(); status();
+    if (!saveCalibration(dry,wet)) {server.send(500,"application/json","{\"error\":\"Save failed\"}");return;}
+    status();
   });
   server.onNotFound([]{server.send(404,"text/plain","Not found");});
   sample();server.begin();
@@ -513,6 +561,7 @@ void loop() {
   int remoteMode = homeAssistant.takeMode();
   if (remoteMode >= 0) setMode(remoteMode == 1);
   if (homeAssistant.takeSample()) sample();
+  handleCalibration();
   publishHomeAssistant();
   updateLed();
   while (Serial.available()) {

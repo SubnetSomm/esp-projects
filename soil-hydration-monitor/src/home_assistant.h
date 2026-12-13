@@ -27,6 +27,13 @@ inline bool validMqttSettings(const MqttSettings &s) {
 class HomeAssistant {
 public:
   MqttSettings settings;
+  uint16_t draftDry = 0, draftWet = 0;
+  const char *calStatus = "Saved";
+  String calibrationCommand;
+  void resetDraft(uint16_t dry, uint16_t wet) {
+    draftDry = dry; draftWet = wet;
+    calibrationCommand = ""; calStatus = "Saved"; changed();
+  }
   HomeAssistant() : client(socket) {}
   void begin(const String &hostname, uint32_t nonce = 0) {
     id = hostname;
@@ -55,6 +62,9 @@ public:
         else if (length == 7 && !memcmp(payload, "monitor", 7)) requestedMode = 0;
       } else if (!sleeping && String(topic) == base + "/sample/set" && length == 5 && !memcmp(payload, "PRESS", 5)) {
         sampleRequested = true;
+      } else if (!sleeping && String(topic) == base + "/calibration/set" && length && length <= 20) {
+        calibrationCommand = "";
+        for (unsigned i = 0; i < length; ++i) calibrationCommand += char(payload[i]);
       }
     });
   }
@@ -88,6 +98,8 @@ public:
       // Commands are transient: clear any old retained commands before subscribing.
       client.publish((base + "/mode/set").c_str(), "", true);
       client.publish((base + "/sample/set").c_str(), "", true);
+      client.publish((base + "/calibration/set").c_str(), "", true);
+      client.subscribe((base + "/calibration/set").c_str());
       client.subscribe((base + "/mode/set").c_str());
       client.subscribe((base + "/sample/set").c_str());
       client.subscribe("homeassistant/status");
@@ -103,7 +115,7 @@ public:
   int takeMode() { int result = requestedMode; requestedMode = -1; return result; }
   bool takeSample() { bool result = sampleRequested; sampleRequested = false; return result; }
   void changed() { dirty = true; deliveryConfirmed = false; stateEchoConfirmed = false; }
-  void setSleeping(bool value) { sleeping = value; requestedMode = -1; sampleRequested = false; changed(); }
+  void setSleeping(bool value) { sleeping = value; calibrationCommand = ""; requestedMode = -1; sampleRequested = false; changed(); }
   bool delivered() const { return deliveryConfirmed; }
   bool publishState(uint16_t raw, float moisture, uint16_t batteryMv, bool watering,
                     const char *advice, bool needsWater, bool soilValid, int rssi, uint32_t sequence) {
@@ -116,6 +128,8 @@ public:
     s += ",\"mode\":\"" + String(watering ? "watering" : "monitor") + "\",\"advice\":" + jsonQuote(advice);
     s += ",\"needs_water\":" + String(needsWater ? "true" : "false");
     s += ",\"soil_valid\":" + String(soilValid ? "true" : "false") + ",\"rssi\":" + String(rssi);
+    s += ",\"draft_dry\":" + String(draftDry) + ",\"draft_wet\":" + String(draftWet);
+    s += ",\"calibration_status\":" + jsonQuote(calStatus);
     s += ",\"sequence\":" + String(sequence);
     s += ",\"session\":" + String(sessionNonce) + ",\"transmission\":" + String(++transmissions) + "}";
     // Non-retained readings prevent an old sample being presented as fresh on HA restart.
@@ -147,9 +161,9 @@ private:
     String stateTopic = base + "/state";
     String s = "{\"name\":" + jsonQuote(name) + ",\"unique_id\":" + jsonQuote(id + "_" + key);
     s += ",\"state_topic\":" + jsonQuote(stateTopic) + ",\"availability_topic\":" + jsonQuote(base + "/availability");
-    if (String(domain) == "select") s += ",\"availability_template\":\"{{ 'online' if value == 'online' else 'offline' }}\"";
+    if (String(domain) == "select" || String(domain) == "number") s += ",\"availability_template\":\"{{ 'online' if value == 'online' else 'offline' }}\"";
     else s += ",\"availability_template\":\"{{ 'online' if value in ['online','sleeping'] else 'offline' }}\"";
-    s += ",\"device\":{\"identifiers\":[" + jsonQuote(id) + "],\"name\":\"Soil Monitor\",\"manufacturer\":\"Seeed Studio\",\"model\":\"XIAO ESP32C3 soil monitor\",\"sw_version\":\"home-assistant-2\",\"configuration_url\":" + jsonQuote("http://" + WiFi.localIP().toString()) + "}";
+    s += ",\"device\":{\"identifiers\":[" + jsonQuote(id) + "],\"name\":\"Soil Monitor\",\"manufacturer\":\"Seeed Studio\",\"model\":\"XIAO ESP32C3 soil monitor\",\"sw_version\":\"home-assistant-3\",\"configuration_url\":" + jsonQuote("http://" + WiFi.localIP().toString()) + "}";
     s += options + "}";
     return client.publish((String("homeassistant/") + domain + "/" + id + "/" + key + "/config").c_str(), s.c_str(), true);
   }
@@ -167,6 +181,25 @@ private:
     ok = entity("binary_sensor", "needs_water", "Water needed", ",\"value_template\":\"{{ 'ON' if value_json.needs_water else 'OFF' }}\",\"expire_after\":3600,\"icon\":\"mdi:watering-can\"") && ok;
     ok = entity("binary_sensor", "soil_valid", "Probe valid", ",\"value_template\":\"{{ 'ON' if value_json.soil_valid else 'OFF' }}\",\"expire_after\":3600,\"entity_category\":\"diagnostic\"") && ok;
     ok = entity("select", "sampling_mode", "Sampling mode", ",\"value_template\":\"{{ value_json.mode }}\",\"command_topic\":" + jsonQuote(base + "/mode/set") + ",\"options\":[\"monitor\",\"watering\"],\"retain\":false") && ok;
+    ok = sensor("calibration_status", "Calibration status") && ok;
+    for (const char *side : {"dry", "wet"}) {
+      String key = String("draft_") + side;
+      ok = entity("number", key.c_str(), key == "draft_dry" ? "Dry reference" : "Wet reference",
+        ",\"min\":0,\"max\":4095,\"step\":1,\"mode\":\"box\",\"entity_category\":\"config\",\"retain\":false,\"command_topic\":" +
+        jsonQuote(base + "/calibration/set") + ",\"command_template\":\"" + side +
+        "={{ value | int }}\",\"value_template\":\"{{ value_json." + key + " }}\"") && ok;
+    }
+    auto action = [&](const char *key, const char *name) {
+      String config = "{\"name\":" + jsonQuote(name) + ",\"unique_id\":" + jsonQuote(id + "_" + key) +
+        ",\"command_topic\":" + jsonQuote(base + "/calibration/set") + ",\"availability_topic\":" + jsonQuote(base + "/availability") +
+        ",\"availability_template\":\"{{ 'online' if value == 'online' else 'offline' }}\",\"payload_press\":" + jsonQuote(key) +
+        ",\"retain\":false,\"entity_category\":\"config\",\"device\":{\"identifiers\":[" + jsonQuote(id) + "]}}";
+      return client.publish(("homeassistant/button/" + id + "/" + key + "/config").c_str(), config.c_str(), true);
+    };
+    ok = action("capture_dry", "Capture dry") && ok;
+    ok = action("capture_wet", "Capture wet") && ok;
+    ok = action("save_calibration", "Save calibration") && ok;
+    ok = action("discard_changes", "Discard changes") && ok;
     // Buttons have no state_topic; construct the button separately below.
     String button = "{\"name\":\"Sample now\",\"unique_id\":" + jsonQuote(id + "_sample_now") +
       ",\"command_topic\":" + jsonQuote(base + "/sample/set") + ",\"availability_topic\":" + jsonQuote(base + "/availability") +
